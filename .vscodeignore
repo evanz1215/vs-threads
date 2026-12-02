@@ -1,0 +1,9 @@
+.vscode/**
+src/**
+out/testParser.*
+out/**/*.map
+*cookies*
+tsconfig.json
+*.vsix
+node_modules/**
+.gitignore

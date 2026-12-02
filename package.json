@@ -1,0 +1,91 @@
+{
+  "name": "vs-threads",
+  "displayName": "VS Threads",
+  "description": "在 VS Code 側邊欄低調閱讀 Threads 動態與留言串（預設點擊才載入圖片/影片省資源）",
+  "version": "0.1.3",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "vs-threads",
+          "title": "Threads",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "vs-threads": [
+        {
+          "type": "webview",
+          "id": "vsThreads.feedView",
+          "name": "Threads"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "vsThreads.refresh",
+        "title": "Threads: 重新整理動態",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "vsThreads.toggleStealth",
+        "title": "Threads: 切換自動載入圖片 (預設關閉以省資源)",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "vsThreads.importCookie",
+        "title": "Threads: 匯入 Cookie (.txt / .json / 剪貼簿)",
+        "icon": "$(key)"
+      },
+      {
+        "command": "vsThreads.clearCookie",
+        "title": "Threads: 清除已儲存的 Cookie"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "vsThreads.refresh",
+          "when": "view == vsThreads.feedView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "vsThreads.toggleStealth",
+          "when": "view == vsThreads.feedView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "vsThreads.importCookie",
+          "when": "view == vsThreads.feedView",
+          "group": "navigation@3"
+        },
+        {
+          "command": "vsThreads.clearCookie",
+          "when": "view == vsThreads.feedView",
+          "group": "1_cookie@1"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "npm run compile && node ./out/testParser.js"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}
