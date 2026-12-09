@@ -84,7 +84,7 @@ const USER_AGENT =
 const IG_APP_ID = '238260118697367';
 // shortcut: fallback doc_ids; directQueryDocId is read from HTML and paginationDocId auto-refreshes from JS bundles on rotation
 const DEFAULT_FEED_DIRECT_DOC_ID = '29340070872298659';
-const DEFAULT_FEED_PAGINATION_DOC_ID = '30551183294481544';
+const DEFAULT_FEED_PAGINATION_DOC_ID = '30398783936376301';
 
 function isAllowedCookieDomain(domain?: string): boolean {
   if (!domain) return true;
@@ -945,7 +945,7 @@ export class ThreadsClient {
 
         if (Array.isArray(json?.errors) && !json?.data) {
           const msg = json.errors.map((e: any) => String(e?.message || '')).join(' ');
-          if (/PersistedQuery|document|doc_id|Unknown operation/i.test(msg)) {
+          if (/PersistedQuery|document|doc_id|Unknown operation|missing_required_variable/i.test(msg)) {
             needsDocIdRefresh = true;
           } else {
             transientError = true;
