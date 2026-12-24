@@ -171,6 +171,12 @@ export function parseCookieInput(raw: string): ParsedCookies {
   };
 }
 
+export function parsePostLink(text: string): { username: string; code: string } | null {
+  const m = text.match(/\bthreads\.(?:com|net)\/(?:@([\w.]+)\/post|t)\/([\w-]+)/i);
+  // /t/ links carry no username; Threads redirects any username to the real author
+  return m && { username: m[1] || 'x', code: m[2] };
+}
+
 function walkJson(node: unknown, visitor: (obj: any) => void): void {
   if (!node || typeof node !== 'object') return;
   visitor(node);
@@ -1062,6 +1068,9 @@ export class ThreadsClient {
     }
     const html = await res.text();
     const { replyCursor, replyVariables, ...detail } = parsePostDetailHtml(html, code);
+    if (!detail.target) {
+      throw new Error('找不到這則貼文，可能已刪除、不公開，或 Cookie 已失效');
+    }
     this.replyPages.set(code, {
       referer: url,
       session: parseFeedHtml(html, 'for_you').session,

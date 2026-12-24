@@ -2,7 +2,7 @@
   "name": "vs-threads",
   "displayName": "VS Threads",
   "description": "在 VS Code 側邊欄低調閱讀 Threads 動態與留言串（預設點擊才載入圖片/影片省資源）",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "publisher": "local",
   "engines": {
     "vscode": "^1.85.0"
@@ -48,11 +48,22 @@
         "icon": "$(key)"
       },
       {
+        "command": "vsThreads.openLink",
+        "title": "Threads: 開啟貼文連結",
+        "icon": "$(link)"
+      },
+      {
         "command": "vsThreads.clearCookie",
         "title": "Threads: 清除已儲存的 Cookie"
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "vsThreads.openLink",
+          "when": "view.vsThreads.feedView.visible"
+        }
+      ],
       "view/title": [
         {
           "command": "vsThreads.refresh",
@@ -68,6 +79,11 @@
           "command": "vsThreads.importCookie",
           "when": "view == vsThreads.feedView",
           "group": "navigation@3"
+        },
+        {
+          "command": "vsThreads.openLink",
+          "when": "view == vsThreads.feedView",
+          "group": "navigation@4"
         },
         {
           "command": "vsThreads.clearCookie",

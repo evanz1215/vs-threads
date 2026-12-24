@@ -1,7 +1,7 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
-import { ThreadsClient, parseCookieInput, parsePostDetailHtml } from './threadsClient';
+import { ThreadsClient, parseCookieInput, parsePostDetailHtml, parsePostLink } from './threadsClient';
 
 async function run(): Promise<void> {
   // 1. Unit checks for all 3 cookie formats
@@ -66,6 +66,14 @@ async function run(): Promise<void> {
   assert.strictEqual(paged.replyCursor, 'next');
   assert.deepStrictEqual(paged.replyVariables, { postID: '1' });
   assert.strictEqual(parsePostDetailHtml(detailHtml(false), 'T').hasMoreReplies, false);
+
+  // Pasted post links
+  const link = { username: 'a.b_1', code: 'DhT-t3vEyaH' };
+  assert.deepStrictEqual(parsePostLink('https://www.threads.com/@a.b_1/post/DhT-t3vEyaH?xmt=abc'), link);
+  assert.deepStrictEqual(parsePostLink('看這個 threads.net/@a.b_1/post/DhT-t3vEyaH/media'), link);
+  assert.strictEqual(parsePostLink('https://www.threads.com/t/DhT-t3vEyaH')?.code, link.code);
+  assert.strictEqual(parsePostLink('https://www.threads.com/@a.b_1'), null);
+  assert.strictEqual(parsePostLink('https://example.com/@a.b_1/post/DhT-t3vEyaH'), null);
 
   // 3. Optional live check if www.threads.com_cookies.txt is present
   const localCookiePath = path.resolve(__dirname, '..', 'www.threads.com_cookies.txt');

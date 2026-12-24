@@ -1,6 +1,6 @@
 import * as crypto from 'crypto';
 import * as vscode from 'vscode';
-import { ThreadsClient } from './threadsClient';
+import { ThreadsClient, parsePostLink } from './threadsClient';
 
 export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = 'vsThreads.feedView';
@@ -111,6 +111,23 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
     this.syncState();
     if (!this.client.hasCookies()) return;
     await this.loadFeed(this.currentVariant);
+  }
+
+  public async openLink(): Promise<void> {
+    if (!this.client.hasCookies()) {
+      vscode.window.showWarningMessage('請先匯入 Threads Cookie');
+      return;
+    }
+    const input = await vscode.window.showInputBox({
+      prompt: '貼上 Threads 貼文連結',
+      placeHolder: 'https://www.threads.com/@username/post/...',
+      validateInput: v => (!v.trim() || parsePostLink(v) ? undefined : '這不是 Threads 貼文連結'),
+    });
+    const link = parsePostLink(input || '');
+    if (link) {
+      this.view?.show();
+      this.postMessage({ type: 'openLink', ...link });
+    }
   }
 
   private async loadFeed(variant: 'for_you' | 'following'): Promise<void> {
@@ -1303,6 +1320,9 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
         }
         break;
       }
+      case 'openLink':
+        openDetail(msg.username, msg.code);
+        break;
       case 'postDetailData': {
         const level = findLevel(msg.code);
         if (!level) break;
