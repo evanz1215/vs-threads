@@ -49,7 +49,14 @@ export interface FeedResult {
 export interface PostDetailResult {
   parents: ThreadPost[];
   target: ThreadPost | null;
+  continuation: ThreadPost[];
   replies: ThreadChain[];
+  hasMoreReplies: boolean;
+}
+
+export interface MoreRepliesResult {
+  replies: ThreadChain[];
+  hasMoreReplies: boolean;
 }
 
 export interface ParsedCookies {
@@ -79,12 +86,22 @@ interface PaginationSession {
   jsUrls: string[];
 }
 
+interface ReplyPage {
+  referer: string;
+  session: PaginationSession;
+  variables: Record<string, unknown>;
+  cursor: string | null;
+}
+
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const IG_APP_ID = '238260118697367';
 // shortcut: fallback doc_ids; directQueryDocId is read from HTML and paginationDocId auto-refreshes from JS bundles on rotation
 const DEFAULT_FEED_DIRECT_DOC_ID = '29340070872298659';
 const DEFAULT_FEED_PAGINATION_DOC_ID = '30398783936376301';
+const DEFAULT_REPLIES_DOC_ID = '40815288891449698';
+const REPLIES_QUERY = 'BarcelonaPostPageDirectRepliesRefetchQuery';
+const STALE_DOC_ID_RE = /PersistedQuery|document|doc_id|Unknown operation|missing_required_variable/i;
 
 function isAllowedCookieDomain(domain?: string): boolean {
   if (!domain) return true;
@@ -437,16 +454,39 @@ export function parseFeedHtml(html: string, variant: 'for_you' | 'following'): {
   };
 }
 
-export function parsePostDetailHtml(html: string, targetCode: string): PostDetailResult {
+function parseDirectReplies(directReplies: any): { replies: ThreadChain[]; cursor: string | null } {
+  const replies: ThreadChain[] = [];
+  for (const edge of directReplies?.edges || []) {
+    const postEdges = edge?.node?.posts?.edges;
+    if (!Array.isArray(postEdges)) continue;
+    const posts = postEdges
+      .map((pe: any) => normalizePost(pe?.node))
+      .filter((p: ThreadPost | null): p is ThreadPost => p !== null);
+    if (posts.length > 0) replies.push({ id: posts[0].id, posts });
+  }
+  const pageInfo = directReplies?.page_info;
+  return { replies, cursor: (pageInfo?.has_next_page && pageInfo.end_cursor) || null };
+}
+
+export function parsePostDetailHtml(
+  html: string,
+  targetCode: string
+): PostDetailResult & { replyCursor: string | null; replyVariables: Record<string, unknown> } {
   const blocks = extractSjsBlocks(html);
   const parents: ThreadPost[] = [];
   const seenParents = new Set<string>();
+  let continuation: ThreadPost[] = [];
   const replies: ThreadChain[] = [];
   const seenReplies = new Set<string>();
   const mergedMediaByCode = new Map<string, any>();
+  let replyCursor: string | null = null;
+  let replyVariables: Record<string, unknown> = {};
 
   for (const block of blocks) {
     walkJson(block, obj => {
+      if (obj?.queryName === 'BarcelonaPostPageDownwardQuery' && obj.variables) {
+        replyVariables = obj.variables;
+      }
       const data = obj?.result?.data;
       if (!data || typeof data !== 'object') return;
 
@@ -474,18 +514,23 @@ export function parsePostDetailHtml(html: string, targetCode: string): PostDetai
           }
         }
 
-        const downEdges = media.text_post_app_info?.direct_replies?.edges;
-        if (Array.isArray(downEdges)) {
-          for (const edge of downEdges) {
-            const postEdges = edge?.node?.posts?.edges;
-            if (Array.isArray(postEdges)) {
-              const chainPosts = postEdges
-                .map((pe: any) => normalizePost(pe?.node))
-                .filter((p: ThreadPost | null): p is ThreadPost => p !== null);
-              if (chainPosts.length > 0 && !seenReplies.has(chainPosts[0].id)) {
-                seenReplies.add(chainPosts[0].id);
-                replies.push({ id: chainPosts[0].id, posts: chainPosts });
-              }
+        // The author's own follow-up posts are not part of direct_replies
+        // shortcut: first page only, paginate if a self_thread ever reports has_next_page
+        const selfEdges = media.text_post_app_info?.self_thread?.posts?.edges;
+        if (Array.isArray(selfEdges)) {
+          continuation = selfEdges
+            .map((edge: any) => normalizePost(edge?.node))
+            .filter((p: ThreadPost | null): p is ThreadPost => p !== null);
+        }
+
+        const directReplies = media.text_post_app_info?.direct_replies;
+        if (Array.isArray(directReplies?.edges)) {
+          const page = parseDirectReplies(directReplies);
+          replyCursor = page.cursor;
+          for (const chain of page.replies) {
+            if (!seenReplies.has(chain.id)) {
+              seenReplies.add(chain.id);
+              replies.push(chain);
             }
           }
         }
@@ -518,7 +563,7 @@ export function parsePostDetailHtml(html: string, targetCode: string): PostDetai
   }
 
   const target = normalizePost(mergedMediaByCode.get(targetCode)) || null;
-  return { parents, target, replies };
+  return { parents, target, continuation, replies, hasMoreReplies: replyCursor !== null, replyCursor, replyVariables };
 }
 
 function isAllowedMediaHost(rawUrl: string): boolean {
@@ -541,6 +586,8 @@ export class ThreadsClient {
   private cookies: ParsedCookies | null = null;
   private session: PaginationSession | null = null;
   private paginationDocId = DEFAULT_FEED_PAGINATION_DOC_ID;
+  private repliesDocId = DEFAULT_REPLIES_DOC_ID;
+  private replyPages = new Map<string, ReplyPage>();
   private pendingSeenPks = new Set<string>();
   private loadedThreads: FeedStateItem[][] = [];
   private lastRequestTimeMs = 0;
@@ -550,6 +597,7 @@ export class ThreadsClient {
   public setCookieInput(raw: string): ParsedCookies {
     this.cookies = parseCookieInput(raw);
     this.session = null;
+    this.replyPages.clear();
     this.pendingSeenPks.clear();
     this.loadedThreads = [];
     return this.cookies;
@@ -558,6 +606,7 @@ export class ThreadsClient {
   public clearCookies(): void {
     this.cookies = null;
     this.session = null;
+    this.replyPages.clear();
     this.pendingSeenPks.clear();
     this.loadedThreads = [];
   }
@@ -844,6 +893,43 @@ export class ThreadsClient {
     return this.postGraphql(docId, 'BarcelonaFeedPaginationDirectQuery', vars);
   }
 
+  private sendGraphql(
+    s: PaginationSession,
+    referer: string,
+    docId: string,
+    friendlyName: string,
+    variables: Record<string, unknown>
+  ): Promise<Response> {
+    const body = new URLSearchParams({
+      av: s.actorId || '0',
+      __user: '0',
+      __a: '1',
+      fb_dtsg: s.dtsg,
+      lsd: s.lsd,
+      fb_api_req_friendly_name: friendlyName,
+      variables: JSON.stringify(variables),
+      doc_id: docId,
+    });
+    return fetch('https://www.threads.com/api/graphql/', {
+      method: 'POST',
+      headers: {
+        Cookie: this.cookies!.cookieHeader,
+        'User-Agent': USER_AGENT,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-FB-LSD': s.lsd,
+        'X-CSRFToken': this.cookies!.csrfToken,
+        'X-IG-App-ID': IG_APP_ID,
+        'X-FB-Friendly-Name': friendlyName,
+        'Sec-Fetch-Dest': 'empty',
+        'Sec-Fetch-Mode': 'cors',
+        'Sec-Fetch-Site': 'same-origin',
+        Origin: 'https://www.threads.com',
+        Referer: referer,
+      },
+      body: body.toString(),
+    });
+  }
+
   private async postGraphql(
     docId: string,
     friendlyName: string,
@@ -858,38 +944,10 @@ export class ThreadsClient {
     transientError: boolean;
   }> {
     const s = this.session!;
-    const body = new URLSearchParams({
-      av: s.actorId || '0',
-      __user: '0',
-      __a: '1',
-      fb_dtsg: s.dtsg,
-      lsd: s.lsd,
-      fb_api_req_friendly_name: friendlyName,
-      variables: JSON.stringify(variables),
-      doc_id: docId,
-    });
-
     const refererPath = s.variant === 'following' ? '/following' : '/';
     let res: Response;
     try {
-      res = await fetch('https://www.threads.com/api/graphql/', {
-        method: 'POST',
-        headers: {
-          Cookie: this.cookies!.cookieHeader,
-          'User-Agent': USER_AGENT,
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'X-FB-LSD': s.lsd,
-          'X-CSRFToken': this.cookies!.csrfToken,
-          'X-IG-App-ID': IG_APP_ID,
-          'X-FB-Friendly-Name': friendlyName,
-          'Sec-Fetch-Dest': 'empty',
-          'Sec-Fetch-Mode': 'cors',
-          'Sec-Fetch-Site': 'same-origin',
-          Origin: 'https://www.threads.com',
-          Referer: `https://www.threads.com${refererPath}`,
-        },
-        body: body.toString(),
-      });
+      res = await this.sendGraphql(s, `https://www.threads.com${refererPath}`, docId, friendlyName, variables);
     } catch {
       return {
         chains: [],
@@ -945,7 +1003,7 @@ export class ThreadsClient {
 
         if (Array.isArray(json?.errors) && !json?.data) {
           const msg = json.errors.map((e: any) => String(e?.message || '')).join(' ');
-          if (/PersistedQuery|document|doc_id|Unknown operation|missing_required_variable/i.test(msg)) {
+          if (STALE_DOC_ID_RE.test(msg)) {
             needsDocIdRefresh = true;
           } else {
             transientError = true;
@@ -994,7 +1052,8 @@ export class ThreadsClient {
     if (!/^[\w.]+$/.test(username) || !/^[\w-]+$/.test(code)) {
       throw new Error('無效的貼文參數');
     }
-    const res = await fetch(`https://www.threads.com/@${username}/post/${code}`, {
+    const url = `https://www.threads.com/@${username}/post/${code}`;
+    const res = await fetch(url, {
       headers: this.getDocumentHeaders(),
       redirect: 'follow',
     });
@@ -1002,7 +1061,57 @@ export class ThreadsClient {
       throw new Error(`讀取貼文失敗 (HTTP ${res.status})`);
     }
     const html = await res.text();
-    return parsePostDetailHtml(html, code);
+    const { replyCursor, replyVariables, ...detail } = parsePostDetailHtml(html, code);
+    this.replyPages.set(code, {
+      referer: url,
+      session: parseFeedHtml(html, 'for_you').session,
+      variables: replyVariables,
+      cursor: replyCursor,
+    });
+    return detail;
+  }
+
+  public clearReplyPages(): void {
+    this.replyPages.clear();
+  }
+
+  public async fetchMoreReplies(code: string): Promise<MoreRepliesResult> {
+    const page = this.replyPages.get(code);
+    if (!this.cookies || !page?.cursor) {
+      return { replies: [], hasMoreReplies: false };
+    }
+
+    let directReplies = await this.queryReplies(page);
+    if (directReplies === 'stale') {
+      const discovered = await this.discoverDocId(page.session.jsUrls, REPLIES_QUERY);
+      if (discovered && discovered !== this.repliesDocId) {
+        this.repliesDocId = discovered;
+        directReplies = await this.queryReplies(page);
+      }
+    }
+    if (!Array.isArray(directReplies?.edges)) {
+      throw new Error('載入更多回覆失敗，請點擊重試');
+    }
+
+    const { replies, cursor } = parseDirectReplies(directReplies);
+    page.cursor = cursor;
+    return { replies, hasMoreReplies: cursor !== null };
+  }
+
+  private async queryReplies(page: ReplyPage): Promise<any> {
+    const res = await this.sendGraphql(page.session, page.referer, this.repliesDocId, REPLIES_QUERY, {
+      ...page.variables,
+      first: 10,
+      after: page.cursor,
+    });
+    if (res.status === 400) return 'stale';
+    if (!res.ok) return null;
+
+    const raw = (await res.text()).replace(/^for\s*\(;;\);/, '').trim();
+    const json = JSON.parse(raw.split(/\r?\n/)[0]);
+    const directReplies = json?.data?.media?.text_post_app_info?.direct_replies;
+    if (!directReplies && STALE_DOC_ID_RE.test(JSON.stringify(json?.errors || ''))) return 'stale';
+    return directReplies;
   }
 
   public async fetchImageDataUrl(url: string): Promise<string> {

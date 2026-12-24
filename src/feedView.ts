@@ -52,6 +52,14 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
             await this.loadPostDetail(msg.username, msg.code);
           }
           break;
+        case 'closeDetail':
+          this.client.clearReplyPages();
+          break;
+        case 'loadMoreReplies':
+          if (typeof msg.code === 'string') {
+            await this.loadMoreReplies(msg.code);
+          }
+          break;
         case 'openExternal':
           if (typeof msg.url === 'string' && msg.url.startsWith('https://www.threads.com/')) {
             await vscode.env.openExternal(vscode.Uri.parse(msg.url));
@@ -150,7 +158,6 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
 
   private async loadPostDetail(username: string, code: string): Promise<void> {
     if (!this.client.hasCookies()) return;
-    this.postMessage({ type: 'loading', target: 'detail', username, code });
     try {
       const detail = await this.client.fetchPostDetail(username, code);
       this.postMessage({
@@ -163,8 +170,18 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
       this.postMessage({
         type: 'error',
         target: 'detail',
+        code,
         message: err?.message || '載入留言串失敗',
       });
+    }
+  }
+
+  private async loadMoreReplies(code: string): Promise<void> {
+    try {
+      const more = await this.client.fetchMoreReplies(code);
+      this.postMessage({ type: 'moreRepliesData', code, ...more });
+    } catch {
+      this.postMessage({ type: 'error', target: 'replies', code });
     }
   }
 
@@ -562,10 +579,10 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
   <div id="detailScreen" class="hidden">
     <div class="backbar">
       <button id="backBtn" class="back-btn">← 返回動態列表</button>
+      <button id="feedBtn" class="back-btn hidden">動態列表</button>
       <button id="detailExtBtn" class="ext-link" title="在瀏覽器開啟">↗ 原串</button>
     </div>
     <div id="detailContent"></div>
-    <div id="detailStatus" class="status-box hidden"></div>
   </div>
 
 <script nonce="${nonce}">
@@ -578,7 +595,6 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
     detectedCookieName: null,
   };
   let savedScrollY = 0;
-  let currentDetailUrl = '';
   let reqCounter = 0;
   const pendingImages = new Map();
   const resolvedImages = new Map();
@@ -592,7 +608,8 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
   const loadMoreWrap = document.getElementById('loadMoreWrap');
   const loadMoreBtn = document.getElementById('loadMoreBtn');
   const detailContent = document.getElementById('detailContent');
-  const detailStatus = document.getElementById('detailStatus');
+  const backBtn = document.getElementById('backBtn');
+  const feedBtn = document.getElementById('feedBtn');
   const autoMediaBtn = document.getElementById('autoMediaBtn');
   const tabForYou = document.getElementById('tabForYou');
   const tabFollowing = document.getElementById('tabFollowing');
@@ -786,6 +803,7 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
           '<span class="spacer"></span>' +
           '<span class="time">' + esc(fmtTime(post.takenAt)) + '</span>' +
           copyBtn +
+          '<button class="ext-link" data-copy-link="' + esc(post.url) + '" title="複製連結">🔗</button>' +
           '<button class="ext-link" data-ext-url="' + esc(post.url) + '" title="在瀏覽器開啟">↗</button>' +
         '</div>' +
         (post.text ? '<div class="text">' + esc(post.text) + '</div>' : '') +
@@ -940,18 +958,107 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
     triggerLoadMore(true);
   });
 
-  document.getElementById('backBtn').addEventListener('click', () => {
-    destroyVideosIn(detailContent);
-    detailScreen.classList.add('hidden');
-    feedScreen.classList.remove('hidden');
-    window.scrollTo(0, savedScrollY);
-  });
+  // One entry per opened post; each keeps its own DOM so going back restores it as it was
+  const levels = [];
+
+  function findLevel(code) {
+    return levels.find(l => l.code === code);
+  }
+
+  function updateBackbar() {
+    const nested = levels.length > 1;
+    backBtn.textContent = nested ? '← 返回上一篇' : '← 返回動態列表';
+    feedBtn.classList.toggle('hidden', !nested);
+  }
+
+  function openDetail(username, code) {
+    const existing = findLevel(code);
+    if (existing) {
+      backToLevel(levels.indexOf(existing));
+      return;
+    }
+    const top = levels[levels.length - 1];
+    if (top) {
+      top.scrollY = window.scrollY;
+      top.el.querySelectorAll('video').forEach(v => v.pause());
+      top.el.classList.add('hidden');
+    } else {
+      savedScrollY = window.scrollY;
+    }
+
+    const el = document.createElement('div');
+    el.innerHTML =
+      '<div class="detail-body"></div>' +
+      '<div class="load-more-wrap hidden"><button class="btn-secondary">載入更多回覆</button></div>' +
+      '<div class="status-box">正在展開討論串...</div>';
+    const [body, moreWrap, status] = el.children;
+    const moreBtn = moreWrap.firstElementChild;
+    moreBtn.addEventListener('click', () => {
+      moreBtn.disabled = true;
+      moreBtn.textContent = '載入中...';
+      vscode.postMessage({ type: 'loadMoreReplies', code });
+    });
+    levels.push({
+      code,
+      url: 'https://www.threads.com/@' + username + '/post/' + code,
+      el, body, moreWrap, moreBtn, status,
+      replyTotal: 0,
+      replyIds: new Set(),
+      scrollY: 0,
+    });
+    detailContent.appendChild(el);
+    updateBackbar();
+    feedScreen.classList.add('hidden');
+    detailScreen.classList.remove('hidden');
+    window.scrollTo(0, 0);
+    vscode.postMessage({ type: 'openPost', username, code });
+  }
+
+  function backToLevel(index) {
+    if (index === levels.length - 1) return;
+    for (const l of levels.splice(index + 1)) {
+      destroyVideosIn(l.el);
+      l.el.remove();
+    }
+    updateBackbar();
+    if (index >= 0) {
+      levels[index].el.classList.remove('hidden');
+      window.scrollTo(0, levels[index].scrollY);
+    } else {
+      detailScreen.classList.add('hidden');
+      feedScreen.classList.remove('hidden');
+      window.scrollTo(0, savedScrollY);
+      vscode.postMessage({ type: 'closeDetail' });
+    }
+  }
+
+  backBtn.addEventListener('click', () => backToLevel(levels.length - 2));
+  feedBtn.addEventListener('click', () => backToLevel(-1));
 
   document.getElementById('detailExtBtn').addEventListener('click', () => {
-    if (currentDetailUrl) {
-      vscode.postMessage({ type: 'openExternal', url: currentDetailUrl });
+    const top = levels[levels.length - 1];
+    if (top) {
+      vscode.postMessage({ type: 'openExternal', url: top.url });
     }
   });
+
+  function appendReplies(level, replies, hasMore) {
+    for (const rc of replies) {
+      if (level.replyIds.has(rc.id)) continue;
+      level.replyIds.add(rc.id);
+      const el = renderChainEl(rc);
+      level.body.appendChild(el);
+      observeAutoImages(el);
+    }
+    const label = level.body.querySelector('.section-label');
+    if (label) {
+      const loaded = level.replyIds.size;
+      label.textContent = '回覆 (已載入 ' + loaded + ' / ' + Math.max(loaded, level.replyTotal) + ')';
+    }
+    level.moreBtn.disabled = false;
+    level.moreBtn.textContent = '載入更多回覆';
+    level.moreWrap.classList.toggle('hidden', !hasMore);
+  }
 
   let loadingMore = false;
   let loadMoreFailed = false;
@@ -995,6 +1102,15 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
     if (extBtn) {
       e.stopPropagation();
       vscode.postMessage({ type: 'openExternal', url: extBtn.getAttribute('data-ext-url') });
+      return;
+    }
+
+    const copyLinkBtn = target.closest('[data-copy-link]');
+    if (copyLinkBtn) {
+      e.stopPropagation();
+      vscode.postMessage({ type: 'copyText', text: copyLinkBtn.getAttribute('data-copy-link') });
+      copyLinkBtn.textContent = '✓';
+      setTimeout(() => { copyLinkBtn.textContent = '🔗'; }, 1200);
       return;
     }
 
@@ -1086,15 +1202,7 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
       const username = openEl.getAttribute('data-open-user');
       const code = openEl.getAttribute('data-open-code');
       if (username && code) {
-        if (detailScreen.classList.contains('hidden')) {
-          savedScrollY = window.scrollY;
-        }
-        destroyVideosIn(detailContent);
-        currentDetailUrl = 'https://www.threads.com/@' + username + '/post/' + code;
-        feedScreen.classList.add('hidden');
-        detailScreen.classList.remove('hidden');
-        window.scrollTo(0, 0);
-        vscode.postMessage({ type: 'openPost', username, code });
+        openDetail(username, code);
       }
     }
   });
@@ -1128,8 +1236,7 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
       }
       case 'loading': {
         if (msg.target === 'feed') {
-          detailScreen.classList.add('hidden');
-          feedScreen.classList.remove('hidden');
+          backToLevel(-1);
           window.scrollTo(0, 0);
           onboarding.classList.add('hidden');
           destroyVideosIn(feedList);
@@ -1141,11 +1248,6 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
         } else if (msg.target === 'more') {
           loadingMore = true;
           loadMoreBtn.textContent = '載入中...';
-        } else if (msg.target === 'detail') {
-          destroyVideosIn(detailContent);
-          detailContent.innerHTML = '';
-          detailStatus.className = 'status-box';
-          detailStatus.textContent = '正在展開討論串...';
         }
         break;
       }
@@ -1202,36 +1304,58 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
         break;
       }
       case 'postDetailData': {
-        detailStatus.classList.add('hidden');
+        const level = findLevel(msg.code);
+        if (!level) break;
+        level.status.classList.add('hidden');
         const d = msg.detail || {};
         let html = '';
         if (Array.isArray(d.parents) && d.parents.length > 0) {
           html += '<div class="chain">' + d.parents.map(p => renderPostHtml(p, false)).join('') + '</div>';
         }
         if (d.target) {
-          currentDetailUrl = d.target.url;
+          level.url = d.target.url;
+          level.replyTotal = d.target.replyCount;
           html += '<div class="chain">' + renderPostHtml(d.target, true) + '</div>';
         }
-        if (Array.isArray(d.replies) && d.replies.length > 0) {
-          html += '<div class="section-label">回覆 (' + d.replies.length + ')</div>';
-          for (const rc of d.replies) {
-            html += '<div class="chain">' + rc.posts.map(p => renderPostHtml(p, false)).join('') + '</div>';
-          }
+        if (Array.isArray(d.continuation) && d.continuation.length > 0) {
+          html += '<div class="chain">' + d.continuation.map(p => renderPostHtml(p, false)).join('') + '</div>';
+        }
+        const replies = d.replies || [];
+        if (replies.length > 0 || d.hasMoreReplies) {
+          html += '<div class="section-label"></div>';
         } else {
           html += '<div class="status-box">尚無顯示的回覆，可點右上角「↗ 原串」在瀏覽器檢視。</div>';
         }
-        detailContent.innerHTML = html;
-        observeAutoImages(detailContent);
+        level.body.innerHTML = html;
+        observeAutoImages(level.body);
+        level.replyIds.clear();
+        appendReplies(level, replies, d.hasMoreReplies);
+        break;
+      }
+      case 'moreRepliesData': {
+        const level = findLevel(msg.code);
+        if (level) appendReplies(level, msg.replies, msg.hasMoreReplies);
         break;
       }
       case 'error': {
+        if (msg.target === 'replies') {
+          const level = findLevel(msg.code);
+          if (level) {
+            level.moreBtn.disabled = false;
+            level.moreBtn.textContent = '載入失敗，點擊重試';
+          }
+          break;
+        }
         loadingMore = false;
         if (msg.target === 'more') {
           loadMoreFailed = true;
           loadMoreBtn.textContent = '載入失敗，點擊重試';
         } else if (msg.target === 'detail') {
-          detailStatus.className = 'error-box';
-          detailStatus.textContent = msg.message;
+          const level = findLevel(msg.code);
+          if (level) {
+            level.status.className = 'error-box';
+            level.status.textContent = msg.message;
+          }
         } else {
           feedStatus.className = 'error-box';
           feedStatus.textContent = msg.message;

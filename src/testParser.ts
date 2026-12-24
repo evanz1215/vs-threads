@@ -1,7 +1,7 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
-import { ThreadsClient, parseCookieInput } from './threadsClient';
+import { ThreadsClient, parseCookieInput, parsePostDetailHtml } from './threadsClient';
 
 async function run(): Promise<void> {
   // 1. Unit checks for all 3 cookie formats
@@ -38,6 +38,35 @@ async function run(): Promise<void> {
 
   console.log('[PASS] Cookie 3-format parser & SSRF boundary checks');
 
+  // Post detail keeps the replies cursor, not the cursor of a nested reply chain
+  const post = (code: string) => ({ node: { pk: code, code, user: { username: 'u' } } });
+  const detailHtml = (hasNext: boolean) =>
+    `<script type="application/json" data-sjs>${JSON.stringify([
+      { queryName: 'BarcelonaPostPageDownwardQuery', variables: { postID: '1' } },
+      {
+        result: {
+          data: {
+            media: {
+              ...post('T').node,
+              text_post_app_info: {
+                self_thread: { posts: { edges: [post('T2')] } },
+                direct_replies: {
+                  edges: [{ node: { posts: { edges: [post('R')], page_info: { end_cursor: 'nested', has_next_page: true } } } }],
+                  page_info: { end_cursor: 'next', has_next_page: hasNext },
+                },
+              },
+            },
+          },
+        },
+      },
+    ])}</script>`;
+  const paged = parsePostDetailHtml(detailHtml(true), 'T');
+  assert.strictEqual(paged.replies.length, 1);
+  assert.deepStrictEqual(paged.continuation.map(p => p.code), ['T2']);
+  assert.strictEqual(paged.replyCursor, 'next');
+  assert.deepStrictEqual(paged.replyVariables, { postID: '1' });
+  assert.strictEqual(parsePostDetailHtml(detailHtml(false), 'T').hasMoreReplies, false);
+
   // 3. Optional live check if www.threads.com_cookies.txt is present
   const localCookiePath = path.resolve(__dirname, '..', 'www.threads.com_cookies.txt');
   if (fs.existsSync(localCookiePath)) {
@@ -63,6 +92,20 @@ async function run(): Promise<void> {
 
     const detail = await client.fetchPostDetail(firstPost.username, firstPost.code);
     assert.ok(detail.target !== null, 'Post detail should resolve target post');
+
+    const busiest = feed.chains.flatMap(c => c.posts).sort((a, b) => b.replyCount - a.replyCount)[0];
+    const busy = await client.fetchPostDetail(busiest.username, busiest.code);
+    if (busy.hasMoreReplies) {
+      // Opening another post must not lose this post's cursor
+      await client.fetchPostDetail(firstPost.username, firstPost.code);
+      // A stale doc_id must recover through discovery
+      (client as any).repliesDocId = '1';
+      const moreReplies = await client.fetchMoreReplies(busiest.code);
+      const firstIds = new Set(busy.replies.map(r => r.id));
+      const added = moreReplies.replies.filter(r => !firstIds.has(r.id)).length;
+      assert.ok(added > 0, 'Reply pagination should yield new replies');
+      console.log(`[PASS] Reply pagination: ${busy.replies.length} + ${added} of ${busiest.replyCount}`);
+    }
 
     if (firstPost.avatarUrl) {
       const dataUrl = await client.fetchImageDataUrl(firstPost.avatarUrl);
