@@ -1,7 +1,7 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
-import { ThreadsClient, parseCookieInput, parsePostDetailHtml, parsePostLink } from './threadsClient';
+import { ThreadsClient, parseCookieInput, parsePostDetailHtml, parsePostLink, parseSearchHtml } from './threadsClient';
 
 async function run(): Promise<void> {
   // 1. Unit checks for all 3 cookie formats
@@ -75,6 +75,25 @@ async function run(): Promise<void> {
   assert.strictEqual(parsePostLink('https://www.threads.com/@a.b_1'), null);
   assert.strictEqual(parsePostLink('https://example.com/@a.b_1/post/DhT-t3vEyaH'), null);
 
+  // Search results keep their own cursor and query variables
+  const searchHtml = (data: unknown) =>
+    `<script type="application/json" data-sjs>${JSON.stringify([
+      { queryName: 'BarcelonaSearchResultsQuery', variables: { query: 'q' } },
+      { result: { data } },
+    ])}</script>`;
+  const found = parseSearchHtml(
+    searchHtml({
+      searchResults: {
+        edges: [{ node: { thread: { thread_items: [{ post: post('S').node }] } } }],
+        page_info: { end_cursor: 'c2', has_next_page: true },
+      },
+    })
+  );
+  assert.deepStrictEqual(found.chains.map(c => c.id), ['S']);
+  assert.strictEqual(found.cursor, 'c2');
+  assert.deepStrictEqual(found.variables, { query: 'q' });
+  assert.throws(() => parseSearchHtml(searchHtml({ viewer: null })));
+
   // 3. Optional live check if www.threads.com_cookies.txt is present
   const localCookiePath = path.resolve(__dirname, '..', 'www.threads.com_cookies.txt');
   if (fs.existsSync(localCookiePath)) {
@@ -107,7 +126,7 @@ async function run(): Promise<void> {
       // Opening another post must not lose this post's cursor
       await client.fetchPostDetail(firstPost.username, firstPost.code);
       // A stale doc_id must recover through discovery
-      (client as any).repliesDocId = '1';
+      (client as any).pagedDocIds.BarcelonaPostPageDirectRepliesRefetchQuery = '1';
       const moreReplies = await client.fetchMoreReplies(busiest.code);
       const firstIds = new Set(busy.replies.map(r => r.id));
       const added = moreReplies.replies.filter(r => !firstIds.has(r.id)).length;
@@ -126,7 +145,25 @@ async function run(): Promise<void> {
   }
 }
 
-run().catch(err => {
+async function runLiveSearch(): Promise<void> {
+  const cookiePath = path.resolve(__dirname, '..', 'www.threads.com_cookies.txt');
+  if (!fs.existsSync(cookiePath)) return;
+  const client = new ThreadsClient();
+  client.setCookieInput(fs.readFileSync(cookiePath, 'utf8'));
+
+  const first = await client.search('貓貓');
+  assert.ok(first.chains.length > 0 && first.hasNextPage, 'Search should return a first page');
+  const second = await client.fetchMoreSearch();
+  // A stale doc_id must recover through discovery
+  (client as any).pagedDocIds.BarcelonaSearchResultsRefetchableQuery = '1';
+  const third = await client.fetchMoreSearch();
+  const ids = [first, second, third].map(r => r.chains.map(c => c.id));
+  assert.ok(ids[1].some(id => !ids[0].includes(id)), 'Second search page should yield new posts');
+  assert.ok(ids[2].some(id => !ids[0].includes(id) && !ids[1].includes(id)), 'Third search page should yield new posts');
+  console.log(`[PASS] Live search: ${ids.map(i => i.length).join(' + ')}`);
+}
+
+Promise.all([run(), runLiveSearch()]).catch(err => {
   console.error('[FAIL]', err);
   process.exit(1);
 });

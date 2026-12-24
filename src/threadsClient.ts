@@ -86,7 +86,7 @@ interface PaginationSession {
   jsUrls: string[];
 }
 
-interface ReplyPage {
+interface PagedQuery {
   referer: string;
   session: PaginationSession;
   variables: Record<string, unknown>;
@@ -99,8 +99,9 @@ const IG_APP_ID = '238260118697367';
 // shortcut: fallback doc_ids; directQueryDocId is read from HTML and paginationDocId auto-refreshes from JS bundles on rotation
 const DEFAULT_FEED_DIRECT_DOC_ID = '29340070872298659';
 const DEFAULT_FEED_PAGINATION_DOC_ID = '30398783936376301';
-const DEFAULT_REPLIES_DOC_ID = '40815288891449698';
 const REPLIES_QUERY = 'BarcelonaPostPageDirectRepliesRefetchQuery';
+const SEARCH_QUERY = 'BarcelonaSearchResultsRefetchableQuery';
+const DEFAULT_PAGED_DOC_IDS = { [REPLIES_QUERY]: '40815288891449698', [SEARCH_QUERY]: '28980978494913160' };
 const STALE_DOC_ID_RE = /PersistedQuery|document|doc_id|Unknown operation|missing_required_variable/i;
 
 function isAllowedCookieDomain(domain?: string): boolean {
@@ -460,6 +461,30 @@ export function parseFeedHtml(html: string, variant: 'for_you' | 'following'): {
   };
 }
 
+function nextCursor(connection: any): string | null {
+  const pageInfo = connection?.page_info;
+  return (pageInfo?.has_next_page && pageInfo.end_cursor) || null;
+}
+
+export function parseSearchHtml(html: string): {
+  chains: ThreadChain[];
+  cursor: string | null;
+  variables: Record<string, unknown>;
+} {
+  let results: any;
+  let variables: Record<string, unknown> = {};
+  for (const block of extractSjsBlocks(html)) {
+    walkJson(block, obj => {
+      if (obj?.queryName === 'BarcelonaSearchResultsQuery' && obj.variables) variables = obj.variables;
+      if (obj?.result?.data?.searchResults) results = obj.result.data.searchResults;
+    });
+  }
+  if (!Array.isArray(results?.edges)) {
+    throw new Error('讀取搜尋結果失敗，請確認 Cookie 是否有效');
+  }
+  return { chains: extractChainsFromNode(results).chains, cursor: nextCursor(results), variables };
+}
+
 function parseDirectReplies(directReplies: any): { replies: ThreadChain[]; cursor: string | null } {
   const replies: ThreadChain[] = [];
   for (const edge of directReplies?.edges || []) {
@@ -470,8 +495,7 @@ function parseDirectReplies(directReplies: any): { replies: ThreadChain[]; curso
       .filter((p: ThreadPost | null): p is ThreadPost => p !== null);
     if (posts.length > 0) replies.push({ id: posts[0].id, posts });
   }
-  const pageInfo = directReplies?.page_info;
-  return { replies, cursor: (pageInfo?.has_next_page && pageInfo.end_cursor) || null };
+  return { replies, cursor: nextCursor(directReplies) };
 }
 
 export function parsePostDetailHtml(
@@ -592,8 +616,9 @@ export class ThreadsClient {
   private cookies: ParsedCookies | null = null;
   private session: PaginationSession | null = null;
   private paginationDocId = DEFAULT_FEED_PAGINATION_DOC_ID;
-  private repliesDocId = DEFAULT_REPLIES_DOC_ID;
-  private replyPages = new Map<string, ReplyPage>();
+  private pagedDocIds: Record<string, string> = { ...DEFAULT_PAGED_DOC_IDS };
+  private searchPage: PagedQuery | null = null;
+  private replyPages = new Map<string, PagedQuery>();
   private pendingSeenPks = new Set<string>();
   private loadedThreads: FeedStateItem[][] = [];
   private lastRequestTimeMs = 0;
@@ -604,6 +629,7 @@ export class ThreadsClient {
     this.cookies = parseCookieInput(raw);
     this.session = null;
     this.replyPages.clear();
+    this.searchPage = null;
     this.pendingSeenPks.clear();
     this.loadedThreads = [];
     return this.cookies;
@@ -613,6 +639,7 @@ export class ThreadsClient {
     this.cookies = null;
     this.session = null;
     this.replyPages.clear();
+    this.searchPage = null;
     this.pendingSeenPks.clear();
     this.loadedThreads = [];
   }
@@ -1090,25 +1117,60 @@ export class ThreadsClient {
       return { replies: [], hasMoreReplies: false };
     }
 
-    let directReplies = await this.queryReplies(page);
-    if (directReplies === 'stale') {
-      const discovered = await this.discoverDocId(page.session.jsUrls, REPLIES_QUERY);
-      if (discovered && discovered !== this.repliesDocId) {
-        this.repliesDocId = discovered;
-        directReplies = await this.queryReplies(page);
-      }
-    }
-    if (!Array.isArray(directReplies?.edges)) {
-      throw new Error('載入更多回覆失敗，請點擊重試');
-    }
-
-    const { replies, cursor } = parseDirectReplies(directReplies);
-    page.cursor = cursor;
-    return { replies, hasMoreReplies: cursor !== null };
+    const directReplies = await this.fetchNextPage(
+      page,
+      REPLIES_QUERY,
+      data => data?.media?.text_post_app_info?.direct_replies
+    );
+    return { replies: parseDirectReplies(directReplies).replies, hasMoreReplies: page.cursor !== null };
   }
 
-  private async queryReplies(page: ReplyPage): Promise<any> {
-    const res = await this.sendGraphql(page.session, page.referer, this.repliesDocId, REPLIES_QUERY, {
+  public async search(query: string): Promise<FeedResult> {
+    this.searchPage = null;
+    const url = `https://www.threads.com/search?q=${encodeURIComponent(query)}`;
+    const res = await fetch(url, { headers: this.getDocumentHeaders(), redirect: 'follow' });
+    if (!res.ok) {
+      throw new Error(`搜尋失敗 (HTTP ${res.status})`);
+    }
+    const html = await res.text();
+    const { chains, cursor, variables } = parseSearchHtml(html);
+    const { session, isLoggedIn } = parseFeedHtml(html, 'for_you');
+    this.searchPage = { referer: url, session, variables, cursor };
+    return { chains, hasNextPage: cursor !== null, isLoggedIn };
+  }
+
+  public async fetchMoreSearch(): Promise<FeedResult> {
+    const page = this.searchPage;
+    if (!this.cookies || !page?.cursor) {
+      return { chains: [], hasNextPage: false, isLoggedIn: Boolean(page?.session.dtsg) };
+    }
+    const results = await this.fetchNextPage(page, SEARCH_QUERY, data => data?.searchResults);
+    return {
+      chains: extractChainsFromNode(results).chains,
+      hasNextPage: page.cursor !== null,
+      isLoggedIn: Boolean(page.session.dtsg),
+    };
+  }
+
+  /** Returns the next connection ({ edges, page_info }) and advances page.cursor. */
+  private async fetchNextPage(page: PagedQuery, opName: string, pick: (data: any) => any): Promise<any> {
+    let connection = await this.queryPage(page, opName, pick);
+    if (connection === 'stale') {
+      const discovered = await this.discoverDocId(page.session.jsUrls, opName);
+      if (discovered && discovered !== this.pagedDocIds[opName]) {
+        this.pagedDocIds[opName] = discovered;
+        connection = await this.queryPage(page, opName, pick);
+      }
+    }
+    if (!Array.isArray(connection?.edges)) {
+      throw new Error('載入更多失敗，請點擊重試');
+    }
+    page.cursor = nextCursor(connection);
+    return connection;
+  }
+
+  private async queryPage(page: PagedQuery, opName: string, pick: (data: any) => any): Promise<any> {
+    const res = await this.sendGraphql(page.session, page.referer, this.pagedDocIds[opName], opName, {
       ...page.variables,
       first: 10,
       after: page.cursor,
@@ -1118,9 +1180,9 @@ export class ThreadsClient {
 
     const raw = (await res.text()).replace(/^for\s*\(;;\);/, '').trim();
     const json = JSON.parse(raw.split(/\r?\n/)[0]);
-    const directReplies = json?.data?.media?.text_post_app_info?.direct_replies;
-    if (!directReplies && STALE_DOC_ID_RE.test(JSON.stringify(json?.errors || ''))) return 'stale';
-    return directReplies;
+    const connection = pick(json?.data);
+    if (!connection && STALE_DOC_ID_RE.test(JSON.stringify(json?.errors || ''))) return 'stale';
+    return connection;
   }
 
   public async fetchImageDataUrl(url: string): Promise<string> {

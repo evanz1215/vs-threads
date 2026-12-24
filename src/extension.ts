@@ -120,6 +120,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       webviewOptions: { retainContextWhenHidden: true },
     }),
     vscode.commands.registerCommand('vsThreads.refresh', () => provider.refresh()),
+    vscode.commands.registerCommand('vsThreads.search', () => provider.openSearch()),
     vscode.commands.registerCommand('vsThreads.openLink', () => provider.openLink()),
     vscode.commands.registerCommand('vsThreads.toggleStealth', () => provider.toggleStealth()),
     vscode.commands.registerCommand('vsThreads.importCookie', () => handleImportCookie('quick')),

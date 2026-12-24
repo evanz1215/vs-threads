@@ -7,7 +7,10 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
 
   private view?: vscode.WebviewView;
   private autoLoadMedia: boolean;
-  private currentVariant: 'for_you' | 'following' = 'for_you';
+  private currentVariant: 'for_you' | 'following' | 'search' = 'for_you';
+  private searchQuery = '';
+  // Bumped per list load so a slow response cannot land in a list opened after it
+  private feedSeq = 0;
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -97,6 +100,7 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
       hasCookies: this.client.hasCookies(),
       autoLoadMedia: this.autoLoadMedia,
       variant: this.currentVariant,
+      searchQuery: this.searchQuery,
       detectedCookieName: detected ? detected.split(/[\\/]/).pop() : null,
     });
   }
@@ -113,31 +117,47 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
     await this.loadFeed(this.currentVariant);
   }
 
-  public async openLink(): Promise<void> {
+  private async promptInput(options: vscode.InputBoxOptions): Promise<string> {
     if (!this.client.hasCookies()) {
       vscode.window.showWarningMessage('請先匯入 Threads Cookie');
-      return;
+      return '';
     }
-    const input = await vscode.window.showInputBox({
+    return ((await vscode.window.showInputBox(options)) || '').trim();
+  }
+
+  public async openSearch(): Promise<void> {
+    const query = await this.promptInput({ prompt: '搜尋 Threads 貼文', placeHolder: '輸入關鍵字' });
+    if (!query) return;
+    this.view?.show();
+    this.currentVariant = 'search';
+    this.searchQuery = query;
+    await this.refresh();
+  }
+
+  public async openLink(): Promise<void> {
+    const input = await this.promptInput({
       prompt: '貼上 Threads 貼文連結',
       placeHolder: 'https://www.threads.com/@username/post/...',
       validateInput: v => (!v.trim() || parsePostLink(v) ? undefined : '這不是 Threads 貼文連結'),
     });
-    const link = parsePostLink(input || '');
+    const link = parsePostLink(input);
     if (link) {
       this.view?.show();
       this.postMessage({ type: 'openLink', ...link });
     }
   }
 
-  private async loadFeed(variant: 'for_you' | 'following'): Promise<void> {
+  private async loadFeed(variant: 'for_you' | 'following' | 'search'): Promise<void> {
     if (!this.client.hasCookies()) {
       this.syncState();
       return;
     }
+    const seq = ++this.feedSeq;
     this.postMessage({ type: 'loading', target: 'feed' });
     try {
-      const data = await this.client.fetchFeed(variant);
+      const data =
+        variant === 'search' ? await this.client.search(this.searchQuery) : await this.client.fetchFeed(variant);
+      if (seq !== this.feedSeq) return;
       this.postMessage({
         type: 'feedData',
         variant,
@@ -146,6 +166,7 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
         isLoggedIn: data.isLoggedIn,
       });
     } catch (err: any) {
+      if (seq !== this.feedSeq) return;
       this.postMessage({
         type: 'error',
         target: 'feed',
@@ -156,15 +177,19 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
 
   private async loadMore(): Promise<void> {
     if (!this.client.hasCookies()) return;
+    const seq = this.feedSeq;
     this.postMessage({ type: 'loading', target: 'more' });
     try {
-      const more = await this.client.fetchMoreFeed();
+      const more =
+        this.currentVariant === 'search' ? await this.client.fetchMoreSearch() : await this.client.fetchMoreFeed();
+      if (seq !== this.feedSeq) return;
       this.postMessage({
         type: 'moreFeedData',
         chains: more.chains,
         hasNextPage: more.hasNextPage,
       });
     } catch (err: any) {
+      if (seq !== this.feedSeq) return;
       this.postMessage({
         type: 'error',
         target: 'more',
@@ -584,6 +609,7 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
       </div>
       <button id="autoMediaBtn" class="pill" title="預設關閉以節省記憶體與流量；點擊貼文上的媒體按鈕才會單獨載入">自動載圖: 關</button>
     </div>
+    <div id="searchLabel" class="section-label hidden"></div>
     <div id="loginWarning" class="notice hidden">目前 Cookie 未處於完整登入態（可能缺少或過期的 sessionid），建議重新匯入。</div>
     <div id="onboarding" class="onboarding hidden"></div>
     <div id="feedList"></div>
@@ -630,6 +656,7 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
   const autoMediaBtn = document.getElementById('autoMediaBtn');
   const tabForYou = document.getElementById('tabForYou');
   const tabFollowing = document.getElementById('tabFollowing');
+  const searchLabel = document.getElementById('searchLabel');
 
   function esc(str) {
     return String(str || '')
@@ -848,6 +875,8 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
     autoMediaBtn.textContent = state.autoLoadMedia ? '自動載圖: 開' : '自動載圖: 關';
     tabForYou.classList.toggle('active', state.variant === 'for_you');
     tabFollowing.classList.toggle('active', state.variant === 'following');
+    searchLabel.classList.toggle('hidden', state.variant !== 'search');
+    searchLabel.textContent = '搜尋：' + state.searchQuery;
     renderOnboarding();
   }
 
@@ -1286,7 +1315,9 @@ export class ThreadsFeedViewProvider implements vscode.WebviewViewProvider {
         }
         if (cachedFeedChains.length === 0) {
           feedStatus.className = 'status-box';
-          feedStatus.textContent = '目前沒有可顯示的貼文，請確認 Cookie 是否有效。';
+          feedStatus.textContent = msg.variant === 'search'
+            ? '找不到符合的貼文。'
+            : '目前沒有可顯示的貼文，請確認 Cookie 是否有效。';
         } else {
           feedStatus.classList.add('hidden');
           for (const c of cachedFeedChains) {
