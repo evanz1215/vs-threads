@@ -618,6 +618,7 @@ export class ThreadsClient {
   private paginationDocId = DEFAULT_FEED_PAGINATION_DOC_ID;
   private pagedDocIds: Record<string, string> = { ...DEFAULT_PAGED_DOC_IDS };
   private searchPage: PagedQuery | null = null;
+  private searchSeq = 0;
   private replyPages = new Map<string, PagedQuery>();
   private pendingSeenPks = new Set<string>();
   private loadedThreads: FeedStateItem[][] = [];
@@ -1125,9 +1126,10 @@ export class ThreadsClient {
     return { replies: parseDirectReplies(directReplies).replies, hasMoreReplies: page.cursor !== null };
   }
 
-  public async search(query: string): Promise<FeedResult> {
+  public async search(query: string, recent = false): Promise<FeedResult> {
     this.searchPage = null;
-    const url = `https://www.threads.com/search?q=${encodeURIComponent(query)}`;
+    const seq = ++this.searchSeq;
+    const url = `https://www.threads.com/search?q=${encodeURIComponent(query)}${recent ? '&filter=recent' : ''}`;
     const res = await fetch(url, { headers: this.getDocumentHeaders(), redirect: 'follow' });
     if (!res.ok) {
       throw new Error(`搜尋失敗 (HTTP ${res.status})`);
@@ -1135,7 +1137,10 @@ export class ThreadsClient {
     const html = await res.text();
     const { chains, cursor, variables } = parseSearchHtml(html);
     const { session, isLoggedIn } = parseFeedHtml(html, 'for_you');
-    this.searchPage = { referer: url, session, variables, cursor };
+    // A slower, older search must not replace the cursor of the current one
+    if (seq === this.searchSeq) {
+      this.searchPage = { referer: url, session, variables, cursor };
+    }
     return { chains, hasNextPage: cursor !== null, isLoggedIn };
   }
 

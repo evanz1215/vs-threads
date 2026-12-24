@@ -151,7 +151,17 @@ async function runLiveSearch(): Promise<void> {
   const client = new ThreadsClient();
   client.setCookieInput(fs.readFileSync(cookiePath, 'utf8'));
 
+  // Of two overlapping searches, the later one owns pagination, whichever answers first
+  const [, recent] = await Promise.all([client.search('貓貓'), client.search('貓貓', true)]);
+  assert.strictEqual((client as any).searchPage.variables.recent, 1, 'Recent search should own the cursor');
+  const recentMore = await client.fetchMoreSearch();
+  const recentIds = recent.chains.map(c => c.id);
+  assert.ok(recentMore.chains.some(c => !recentIds.includes(c.id)), 'Recent search should paginate');
+  const medianAge = (chains: typeof recent.chains) =>
+    chains.map(c => Date.now() / 1000 - c.posts[0].takenAt).sort((a, b) => a - b)[chains.length >> 1];
+
   const first = await client.search('貓貓');
+  assert.ok(medianAge(recent.chains) < medianAge(first.chains), 'Recent results should be newer than top results');
   assert.ok(first.chains.length > 0 && first.hasNextPage, 'Search should return a first page');
   const second = await client.fetchMoreSearch();
   // A stale doc_id must recover through discovery
